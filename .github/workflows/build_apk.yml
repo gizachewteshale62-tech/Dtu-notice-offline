@@ -1,0 +1,175 @@
+name: Build DTU Notice Offline APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    name: Build Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Verify Flutter version
+        run: flutter --version
+
+      - name: Generate Android scaffolding if missing
+        run: |
+          if [ ! -d "android" ]; then
+            flutter create --platforms=android --org edu.dtu --project-name dtu_notice_offline .
+            # Remove boilerplate widget_test.dart if flutter create added one referencing MyApp.
+            if [ -f "test/widget_test.dart" ] && grep -q "MyApp" "test/widget_test.dart"; then
+              rm -f "test/widget_test.dart"
+            fi
+          else
+            echo "android/ directory already exists; skipping flutter create."
+          fi
+
+      - name: Apply Android applicationId, namespace, and app label
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          app_id = "edu.dtu.notice_translator_offline"
+          app_label = "DTU Notice Offline"
+
+          # 1. Update applicationId and namespace in build.gradle.kts or build.gradle
+          gradle_kts = Path("android/app/build.gradle.kts")
+          gradle_groovy = Path("android/app/build.gradle")
+          if gradle_kts.exists():
+              text = gradle_kts.read_text(encoding="utf-8")
+              text, n_ns = re.subn(
+                  r'namespace\s*=\s*"[^"]+"',
+                  f'namespace = "{app_id}"',
+                  text,
+              )
+              text, n_id = re.subn(
+                  r'applicationId\s*=\s*"[^"]+"',
+                  f'applicationId = "{app_id}"',
+                  text,
+              )
+              if n_ns == 0 or n_id == 0:
+                  raise SystemExit(
+                      f"Failed to update build.gradle.kts (namespace matches={n_ns}, applicationId matches={n_id})"
+                  )
+              gradle_kts.write_text(text, encoding="utf-8")
+              print(f"Updated {gradle_kts}: namespace & applicationId -> {app_id}")
+          elif gradle_groovy.exists():
+              text = gradle_groovy.read_text(encoding="utf-8")
+              text, n_ns = re.subn(
+                  r'namespace\s+["\'][^"\']+["\']',
+                  f'namespace "{app_id}"',
+                  text,
+              )
+              text, n_id = re.subn(
+                  r'applicationId\s+["\'][^"\']+["\']',
+                  f'applicationId "{app_id}"',
+                  text,
+              )
+              if n_ns == 0 or n_id == 0:
+                  raise SystemExit(
+                      f"Failed to update build.gradle (namespace matches={n_ns}, applicationId matches={n_id})"
+                  )
+              gradle_groovy.write_text(text, encoding="utf-8")
+              print(f"Updated {gradle_groovy}: namespace & applicationId -> {app_id}")
+          else:
+              raise SystemExit("Neither android/app/build.gradle.kts nor build.gradle found.")
+
+          # 2. Keep MainActivity package and directory aligned with namespace so .MainActivity resolves
+          for root_name in ("kotlin", "java"):
+              src_root = Path("android/app/src/main") / root_name
+              if not src_root.exists():
+                  continue
+              matches = list(src_root.rglob("MainActivity.*"))
+              for src_file in matches:
+                  content = src_file.read_text(encoding="utf-8")
+                  if src_file.suffix == ".kt":
+                      content = re.sub(
+                          r"^package\s+[\w.]+",
+                          f"package {app_id}",
+                          content,
+                          count=1,
+                          flags=re.MULTILINE,
+                      )
+                  elif src_file.suffix == ".java":
+                      content = re.sub(
+                          r"^package\s+[\w.]+;",
+                          f"package {app_id};",
+                          content,
+                          count=1,
+                          flags=re.MULTILINE,
+                      )
+                  dest_dir = src_root.joinpath(*app_id.split("."))
+                  dest_dir.mkdir(parents=True, exist_ok=True)
+                  dest_file = dest_dir / src_file.name
+                  dest_file.write_text(content, encoding="utf-8")
+                  if src_file.resolve() != dest_file.resolve():
+                      src_file.unlink()
+                      # Clean up empty old parent directories
+                      parent = src_file.parent
+                      while parent != src_root and parent.exists() and not any(parent.iterdir()):
+                          parent.rmdir()
+                          parent = parent.parent
+                  print(f"Aligned MainActivity -> {dest_file}")
+
+          # 3. Update android:label on <application> in AndroidManifest.xml
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          if not manifest.exists():
+              raise SystemExit("android/app/src/main/AndroidManifest.xml not found.")
+          m_text = manifest.read_text(encoding="utf-8")
+          m_text, n_lbl = re.subn(
+              r'(<application\b[^>]*?\bandroid:label=")[^"]*(")',
+              rf'\g<1>{app_label}\g<2>',
+              m_text,
+              count=1,
+              flags=re.DOTALL,
+          )
+          if n_lbl == 0:
+              raise SystemExit("Failed to update android:label in AndroidManifest.xml")
+          manifest.write_text(m_text, encoding="utf-8")
+          print(f"Updated {manifest}: android:label -> {app_label}")
+          PY
+
+      - name: Warn if Tesseract traineddata files are missing
+        run: |
+          for f in assets/tessdata/amh.traineddata assets/tessdata/eng.traineddata; do
+            if [ ! -f "$f" ]; then
+              echo "::warning::Missing $f — OCR for that language will show as missing in the Models screen until added."
+            fi
+          done
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dtu-notice-offline-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
